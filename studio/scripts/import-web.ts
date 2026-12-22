@@ -7,6 +7,8 @@
 // Podrazumijevani režim je DODAVANJE: postoji li artikal (po šifri, ID-u ili nazivu), preskače se i ništa se ne briše ni prepisuje
 // (slike i opisi koje je klijent dodao u Studiju ostaju). MODE=replace je potpuna zamjena kataloga: briše i prepisuje sve iz Excela
 // i artikle kojih nema u Excelu, ali SAČUVA sliku, opis, uvodnu rečenicu i oznaku "Novo u ponudi" artikala koji se ponovo uvoze.
+// BRANDS=COOL,VMD (uz XLSX=putanja): uvozi SAMO te brendove. Postojeći artikli tih brendova se osvježavaju iz Excela, a slika,
+// opis i ostala ručno unesena polja ostaju; novi se dodaju; oni kojih nema u Excelu se brišu. Drugi brendovi se ne diraju.
 // Dataset: DATASET=review za pregled prije objave (podrazumijevano production).
 import {getCliClient} from 'sanity/cli'
 import {deployPaused} from './deploy'
@@ -16,6 +18,8 @@ const FILE = process.env.XLSX ?? 'C:/Users/Korisnik/Downloads/Copy of Web import
 const DRY = process.env.DRY === '1'
 const DATASET = process.env.DATASET ?? 'production'
 const REPLACE = process.env.MODE === 'replace'
+const ONLY = (process.env.BRANDS ?? '').split(',').map((b) => b.trim().toUpperCase()).filter(Boolean)
+if (ONLY.length && REPLACE) throw new Error('BRANDS i MODE=replace se ne kombinuju: replace briše cijeli katalog')
 const FILLS: Record<string, string> = {F6C6AD: 'narandžasto', F4B183: 'narandžasto', FFFF00: 'žuto'} // redovi ovih boja se ne uvoze
 
 const t = (v: unknown) => String(v ?? '').replace(/\s+/g, ' ').trim()
@@ -35,14 +39,15 @@ let skippedCool = 0
 const isCool = (o: Record<string, string>) => /^cool\b/i.test(o['Naziv'] ?? '') || /^cool\b/i.test(o['Novi naziv'] ?? '') || /^cool\b/i.test(o['Naziv katalog'] ?? '') || /^cool$/i.test(o['Brend'] ?? '')
 for (let r = 1; r <= Math.min(range.e.r, 20000); r++) {
   if (!t(cell(r, 0)?.v) && !t(cell(r, 1)?.v)) continue
+  const o: Row = {}
+  header.forEach((h, c) => (o[h] = t(cell(r, c)?.v)))
+  if (ONLY.length && !ONLY.includes((o['Brend'] ?? '').toUpperCase())) continue
   const fill = cell(r, 0)?.s?.fgColor?.rgb || cell(r, 1)?.s?.fgColor?.rgb || ''
   if (FILLS[fill]) {
     skipped[FILLS[fill]]++
     continue
   }
-  const o: Row = {}
-  header.forEach((h, c) => (o[h] = t(cell(r, c)?.v)))
-  if (isCool(o)) {
+  if (isCool(o) && !ONLY.includes('COOL')) {
     skippedCool++
     continue
   }
@@ -76,6 +81,7 @@ const items: Item[] = rows.map((row) => {
   let online = col(row, 'Online')
   let pack = col(row, 'Broj komada')
   if (!online && OFF.test(pack)) [online, pack] = [pack, '']
+  if (pack === '0') pack = '' // "0 komada" u paketu je praznina u katalogu
   return {row, r: row.r, name: col(row, 'Novi naziv') || col(row, 'Naziv'), online, pack}
 })
 
@@ -163,7 +169,7 @@ async function run() {
     build(tx)
     await tx.commit()
   }
-  console.log(REPLACE ? 'REŽIM: potpuna zamjena (MODE=replace)' : 'REŽIM: samo dodavanje novih artikala (postojeći se ne diraju)')
+  console.log(ONLY.length ? `REŽIM: samo brendovi ${ONLY.join(', ')}` : REPLACE ? 'REŽIM: potpuna zamjena (MODE=replace)' : 'REŽIM: samo dodavanje novih artikala (postojeći se ne diraju)')
 
   // ---- priprema (ništa se ne upisuje) ----
   // brendovi: postojeći po nazivu, nepoznati se prave bez prikaza na stranici Brendovi
@@ -202,6 +208,76 @@ async function run() {
       }
     }
     return out
+  }
+
+  if (ONLY.length) return syncBrands()
+
+  async function syncBrands() {
+    const FIELDS = ['name', 'sku', 'brand', 'category', 'subcategory', 'tertiaryCategory', 'packSize', 'onlineCode', 'variants']
+    const brandIds = existing.filter((b) => ONLY.includes(b.name.toUpperCase())).map((b) => b._id)
+    const old: Record<string, any>[] = await client.fetch('*[_type=="product" && brand._ref in $ids]', {ids: brandIds})
+    const drafts = old.filter((p) => p._id.startsWith('drafts.'))
+    if (drafts.length) throw new Error('Ima neobjavljenih izmjena (nacrta) u Studiju, prvo ih objaviti: ' + drafts.map((p) => p.name).join(', '))
+    const all: {_id: string; slug?: string}[] = await client.fetch('*[_type=="product"]{_id, "slug": slug.current}')
+    const allIds = new Set(all.map((p) => p._id))
+    const slugs = new Set(all.map((p) => p.slug))
+    const byId = new Map(old.map((p) => [p._id, p]))
+    const bySku = new Map(old.filter((p) => p.sku).map((p) => [p.sku, p]))
+    const matched = new Set<string>()
+    const creates: Record<string, any>[] = []
+    const patches: {id: string; name: string; set: Record<string, any>; unset: string[]; changed: string[]}[] = []
+    const plain = (v: any) => JSON.stringify(v?._ref ?? (Array.isArray(v) ? v.map((x) => [x.name, x.pack ?? '', x.code ?? '']) : v ?? ''))
+
+    const freeSlug = (d: {name: string; sku: string; onlineCode: string}, id: string) => {
+      let slug = slugOf(d.name) || slugOf(d.sku)
+      if (slugs.has(slug)) slug = `${slug}-${slugOf(d.sku || d.onlineCode) || id}`
+      slugs.add(slug)
+      return slug
+    }
+
+    for (const d of docs) {
+      const {brandName, categoryTitle, subcategoryTitle, tertiaryTitle, _id, ...rest} = d
+      const raw: Record<string, any> = {...rest, ...catDocs(categoryTitle, subcategoryTitle, tertiaryTitle), brand: brandRef(brandName)}
+      const doc = JSON.parse(JSON.stringify(raw, (_k, v) => (v === '' ? undefined : v)))
+      const match = byId.get(_id) ?? bySku.get(d.sku)
+      if (match && !matched.has(match._id)) {
+        matched.add(match._id)
+        const set = Object.fromEntries(FIELDS.filter((k) => doc[k] !== undefined).map((k) => [k, doc[k]]))
+        const unset = FIELDS.filter((k) => doc[k] === undefined && match[k] !== undefined)
+        const changed = FIELDS.filter((k) => plain(doc[k]) !== plain(match[k]))
+        // pojedinačni artikal koji postaje artikal s varijantama dobija adresu po novom nazivu
+        if (doc.variants && !match.variants) set.slug = {_type: 'slug', current: freeSlug(d, _id)}
+        if (changed.length) patches.push({id: match._id, name: match.name, set, unset, changed})
+        continue
+      }
+      if (allIds.has(_id)) throw new Error(`ID ${_id} već pripada artiklu drugog brenda (${d.name})`)
+      creates.push({...doc, _id, slug: {_type: 'slug', current: freeSlug(d, _id)}, hidden: false})
+    }
+    const gone = old.filter((p) => !matched.has(p._id))
+
+    const catIds: string[] = await client.fetch('*[_type in ["category","subcategory","tertiaryCategory"]]._id')
+    const newCats = [...cats.values()].filter((c) => !catIds.includes(c._id as string))
+    console.log(`brendovi: ${ONLY.join(', ')} | u bazi sada: ${old.length} | u Excelu: ${docs.length}`)
+    console.log(`novih: ${creates.length}, mijenja se: ${patches.length}, bez izmjene: ${matched.size - patches.length}, briše se: ${gone.length}`)
+    console.log('novih po brendu:', creates.reduce((a, c) => ({...a, [c.brand?._ref]: (a[c.brand?._ref] ?? 0) + 1}), {} as Record<string, number>))
+    console.log('izmjene po poljima:', patches.flatMap((p) => p.changed).reduce((a, k) => ({...a, [k]: (a[k] ?? 0) + 1}), {} as Record<string, number>))
+    patches.slice(0, 15).forEach((p) => console.log(`  ${p.name} [${p.changed}] -> ${p.set.name}`))
+    console.log('brišu se:', gone.map((p) => `${p.sku} ${p.name}`))
+    const manual = (p: Record<string, any>) => p.image || p.intro || p.description || p.newInOffer || p.hidden || p.supplierName || p.manufacturer
+    console.log('PAŽNJA, brišu se a imaju ručno unesene podatke:', gone.filter(manual).map((p) => p.name))
+    console.log('ostaju i zadržavaju ručno unesene podatke:', old.filter((p) => matched.has(p._id) && manual(p)).map((p) => p.name))
+    console.log('nove kategorije/podkategorije:', newCats.map((c) => c.title), '| novi brendovi:', [...newBrands.values()])
+    if (DRY) return console.log('DRY: ništa nije upisano')
+
+    await commit((tx) => {
+      for (const [id, name] of newBrands) tx.createIfNotExists({_id: id, _type: 'brand', name, showOnBrandsPage: false, order: 1000})
+      for (const c of newCats) tx.createIfNotExists(c as {_id: string; _type: string})
+    })
+    for (let k = 0; k < creates.length; k += 100) await commit((tx) => creates.slice(k, k + 100).forEach((d) => tx.createIfNotExists(d as {_id: string; _type: string})))
+    for (let k = 0; k < patches.length; k += 100)
+      await commit((tx) => patches.slice(k, k + 100).forEach((p) => tx.patch(p.id, (x) => x.set(p.set).unset(p.unset))))
+    for (let k = 0; k < gone.length; k += 100) await commit((tx) => gone.slice(k, k + 100).forEach((p) => tx.delete(p._id)))
+    console.log(`upisano: ${creates.length} novih, ${patches.length} izmijenjenih, ${gone.length} obrisanih`)
   }
 
   const have: {_id: string; sku?: string; name?: string}[] = await client.fetch('*[_type=="product"]{_id, sku, name}')
